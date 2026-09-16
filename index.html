@@ -462,7 +462,7 @@ function uuid() {
 }
 
 // ─── App version ────────────────────────────────────────────
-const APP_VERSION = '1.52';
+const APP_VERSION = '1.53';
 
 // ─── Mobile detection ────────────────────────────────────────
 function useIsMobile() {
@@ -1226,6 +1226,39 @@ async function streamChat({ apiKey, model, messages, onChunk, onDone, onError, s
   }
 }
 
+// ─── Recherche web (accès à internet pour le modèle) ──────────
+// 1) DuckDuckGo relayé par le proxy Cloudflare (le navigateur ne peut pas appeler
+//    DDG directement : pas de CORS) ; 2) repli : API Wikipédia FR (CORS ouvert).
+async function searchWeb(query, signal) {
+  let results = [];
+  try {
+    const res = await fetch('https://ricard-zai-proxy.ricard-ai.workers.dev/search?q=' + encodeURIComponent(query), { signal });
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data)) results = data.slice(0, 5);
+    }
+  } catch {}
+  // Actualités faibles pour une requête factuelle ? On complète avec Wikipédia (CORS ouvert)
+  if (results.length < 3) {
+    try {
+      const res = await fetch('https://fr.wikipedia.org/w/api.php?action=query&list=search&format=json&origin=*&srlimit=3&srsearch=' + encodeURIComponent(query), { signal });
+      if (res.ok) {
+        const d = await res.json();
+        (d.query?.search || []).forEach(r => results.push({
+          title: r.title,
+          url: 'https://fr.wikipedia.org/wiki/' + encodeURIComponent(String(r.title).replace(/ /g, '_')),
+          snippet: String(r.snippet || '').replace(/<[^>]+>/g, ''),
+        }));
+      }
+    } catch {}
+  }
+  // Toujours vide ? Requête trop spécifique → retenter avec les deux premiers mots
+  if (results.length === 0) {
+    const short = query.split(/\s+/).slice(0, 2).join(' ').trim();
+    if (short && short !== query) return searchWeb(short, signal);
+  }
+  return results.slice(0, 6);
+}
 // ─── Voice utilities ─────────────────────────────────────────
 function stripMarkdownForSpeech(text) {
   return text
@@ -2068,7 +2101,7 @@ function AppProvider({ children }) {
     return () => { clearTimeout(timer); evts.forEach(ev => window.removeEventListener(ev, reset)); };
   }, [state.profile, state.settings.autoLockMinutes]);
 
-  const sendMessage = useCallback(async ({ tabId, content, attachments = [], abortRef, socratic }) => {
+  const sendMessage = useCallback(async ({ tabId, content, attachments = [], abortRef, socratic, webResults }) => {
     const t = tabId || state.tab;
     const hasContent = content?.trim() || attachments.length;
     if (!hasContent || state.streaming) return;
@@ -2139,6 +2172,13 @@ function AppProvider({ children }) {
       ...conv.messages.filter(m => m.content || m.attachments?.length).map(m => ({ role:m.role, content:buildMsgContent(m) })),
       { role:'user', content: buildMsgContent({ content, attachments }) },
     ];
+    // 🌐 Contexte web : résultats de recherche injectés (toggle de la barre de saisie)
+    if (webResults?.length) {
+      apiMsgs.splice(1, 0, { role:'system', content:
+        '[RÉSULTATS DE RECHERCHE WEB — ' + new Date().toLocaleString('fr-FR') + ']\n' +
+        webResults.map((r, i) => (i + 1) + '. ' + r.title + '\n' + r.url + '\n' + String(r.snippet || '').slice(0, 300)).join('\n\n') +
+        '\n\nUtilise ces résultats s\'ils sont pertinents pour répondre. Si tu t\'en sers, cite les sources (liens) à la fin de ta réponse.' });
+    }
 
     const controller = new AbortController();
     if (abortRef) abortRef.current = controller;
@@ -3423,6 +3463,9 @@ function InputArea({ tabId, placeholder, socratic }) {
   const isMobile = useIsMobile();
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState([]);
+  const [webMode, setWebMode] = useState(false);
+  const [webSearching, setWebSearching] = useState(false);
+  const isKidTab = tabId === 'zya' || tabId === 'zelie';
   const [imageMode, setImageMode] = useState(false);
   const [imgGenerating, setImgGenerating] = useState(false);
   const [showImgPicker, setShowImgPicker] = useState(false);
@@ -3471,17 +3514,17 @@ function InputArea({ tabId, placeholder, socratic }) {
   const ctxPct = maxTk ? Math.min(100, Math.round(usedTk / maxTk * 100)) : null;
 
 
-  const handleFiles = (e) => {
-    Array.from(e.target.files || []).forEach(file => {
+  const addFiles = (files) => {
+    Array.from(files || []).forEach(file => {
       if (file.size > 12 * 1024 * 1024) { alert(`${file.name} dépasse 12 Mo`); return; }
       const reader = new FileReader();
       reader.onload = ev => {
         const dataUrl = ev.target.result;
         setAttachments(prev => [...prev, {
           id: uuid(),
-          name: file.name,
+          name: file.name || 'image collée',
           type: file.type.startsWith('image/') ? 'image' : 'pdf',
-          mimeType: file.type,
+          mimeType: file.type || 'image/png',
           data: dataUrl.split(',')[1],
           preview: file.type.startsWith('image/') ? dataUrl : null,
           size: file.size,
@@ -3489,12 +3532,20 @@ function InputArea({ tabId, placeholder, socratic }) {
       };
       reader.readAsDataURL(file);
     });
-    e.target.value = '';
+  };
+  const handleFiles = (e) => { addFiles(e.target.files); e.target.value = ''; };
+  // Coller (Ctrl+V) ou glisser-déposer une image/PDF directement dans le champ de saisie
+  const filesFromDataTransfer = dt => [...(dt?.items || [])]
+    .filter(i => i.kind === 'file' && (i.type.startsWith('image/') || i.type === 'application/pdf'))
+    .map(i => i.getAsFile()).filter(Boolean);
+  const onPasteOrDrop = e => {
+    const files = filesFromDataTransfer(e.clipboardData || e.dataTransfer);
+    if (files.length) { e.preventDefault(); addFiles(files); }
   };
   const removeAttachment = (id) => setAttachments(prev => prev.filter(a => a.id !== id));
 
   const submit = useCallback(async () => {
-    if ((!text.trim() && !attachments.length) || state.streaming || imgGenerating) return;
+    if ((!text.trim() && !attachments.length) || state.streaming || imgGenerating || webSearching) return;
     if (!hasKey) { dispatch({ type:'TOGGLE_SETTINGS' }); return; }
 
     // ── Mode génération d'image ──────────────────────────
@@ -3527,12 +3578,20 @@ function InputArea({ tabId, placeholder, socratic }) {
     }
 
     // ── Mode texte normal ────────────────────────────────
-    sendMessage({ tabId, content: text.trim(), attachments, abortRef, socratic });
+    // 🌐 Recherche web : si activée, on interroge le web et on injecte les résultats
+    // dans le contexte du modèle avant de répondre
+    let webResults = null;
+    if (webMode && text.trim() && !imageMode) {
+      setWebSearching(true);
+      try { webResults = await searchWeb(text.trim()); } catch {}
+      setWebSearching(false);
+    }
+    sendMessage({ tabId, content: text.trim(), attachments, abortRef, socratic, webResults });
     setText('');
     setAttachments([]);
     setShowPlusMenu(false);
     if (taRef.current) taRef.current.style.height = 'auto';
-  }, [text, attachments, state.streaming, imgGenerating, imageMode, hasKey, tabId, sendMessage, dispatch, state.settings, socratic]);
+  }, [text, attachments, state.streaming, imgGenerating, imageMode, webMode, webSearching, hasKey, tabId, sendMessage, dispatch, state.settings, socratic]);
 
   const onKey = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); } };
   const onInput = e => { setText(e.target.value); e.target.style.height='auto'; e.target.style.height = Math.min(e.target.scrollHeight,160)+'px'; };
@@ -3580,9 +3639,12 @@ function InputArea({ tabId, placeholder, socratic }) {
           </div>
         )}
         <textarea ref={taRef} value={text} onChange={onInput} onKeyDown={onKey}
+          onPaste={onPasteOrDrop} onDrop={onPasteOrDrop}
           placeholder={
             listening ? '🎤 En écoute… parlez maintenant' :
+            webSearching ? '🌐 Recherche sur le web…' :
             imageMode ? '🎨 Décris l\'illustration à créer…' :
+            webMode ? '🌐 Ta question — je chercherai sur le web avant de répondre…' :
             (placeholder || 'Écris ton message… (Entrée pour envoyer)')
           }
           disabled={state.streaming || imgGenerating} rows={1}
@@ -3641,6 +3703,12 @@ function InputArea({ tabId, placeholder, socratic }) {
                               <span style={{ fontSize:20 }}>🎨</span><span>{imageMode ? '✓ Mode illustration actif' : 'Générer une illustration'}</span>
                             </button>
                           )}
+                          {adult && !imageMode && (
+                            <button onClick={() => { setWebMode(v => !v); setShowPlusMenu(false); }}
+                              style={{ ...ITEM, background: webMode ? '#e8f0fe' : 'none', color: webMode ? C.blue : C.ink }}>
+                              <span style={{ fontSize:20 }}>🌐</span><span>{webMode ? '✓ Recherche web active' : 'Chercher sur le web'}</span>
+                            </button>
+                          )}
                           {adult && !isModelLocked(state.profile, state.settings) && (
                             <button onClick={() => { dispatch({ type:'TOGGLE_MODEL_PICKER' }); setShowPlusMenu(false); }} style={ITEM}>
                               <span style={{ fontSize:20 }}>🤖</span>
@@ -3672,6 +3740,12 @@ function InputArea({ tabId, placeholder, socratic }) {
             ) : (
               /* ── DESKTOP : boutons classiques ── */
               <>
+                {!isKidTab && !imageMode && (
+                  <button onClick={() => setWebMode(v => !v)} title={webMode ? 'Recherche web active — cliquer pour désactiver' : 'Chercher sur le web avant de répondre'}
+                    style={{ background: webMode ? '#e8f0fe' : '#f1eee5', border:`1px solid ${webMode ? C.blue : C.faint}`, borderRadius:20, padding:'3px 10px', fontSize:14, cursor:'pointer', color: webMode ? C.blue : '#555', display:'flex', alignItems:'center', gap:3, flexShrink:0 }}>
+                    🌐{webMode ? ' ✓' : ''}
+                  </button>
+                )}
                 <button onClick={() => setImageMode(v => !v)} title={imageMode ? 'Revenir au chat' : 'Générer une illustration'}
                   style={{ background: imageMode ? '#7c3aed' : '#f1eee5', border:`1px solid ${imageMode ? '#7c3aed' : C.faint}`, borderRadius:20, padding:'3px 10px', fontSize:14, cursor:'pointer', color: imageMode ? 'white' : '#555', display:'flex', alignItems:'center', gap:3, flexShrink:0 }}>
                   🎨

@@ -5,6 +5,35 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/).
 
 ---
 
+## [1.53] — 2026-09-16 · 📋 Collage d'images + 🌐 Accès internet pour l'IA
+
+### Ajouté
+- **📋 Coller une image directement dans le champ de saisie** (Ctrl+V, menu contextuel,
+  capture d'écran) — et glisser-déposer un fichier image/PDF dessus. L'image devient une pièce
+  jointe classique (aperçu, suppression), le pipeline d'envoi existant est réutilisé.
+- **🌐 Accès internet pour l'IA** : nouveau toggle 🌐 dans la barre de saisie (desktop) et dans le
+  menu (+) mobile — « Chercher sur le web avant de répondre ». Activé, chaque message déclenche
+  une recherche réelle dont les résultats (titres, URLs, extraits, dates) sont injectés dans le
+  contexte du modèle, avec consigne de citer ses sources. Les modèles GLM par API n'ont AUCUN
+  accès web natif : c'était une limite réelle, pas une excuse du modèle.
+  - Sources : **Bing Actualités RSS + Google Actualités RSS** (conçus pour les machines — les
+    moteurs web classiques Challenge ou servent du contenu bidon aux IP datacenter : DDG répond
+    HTTP 202, Bing HTML des résultats hors-sujet, Mojeek exige du JS) + complément
+    **Wikipédia FR** (CORS ouvert) pour les requêtes factuelles ; repli automatique sur les
+    deux premiers mots si une requête trop spécifique ne renvoie rien.
+  - Relayé par le worker Cloudflare existant (nouvelle route `/search`, CORS, sans clé) ;
+    masqué sur les onglets enfants (Nova/Pixel restent enveloppés).
+  - Limites assumées : la recherche couvre l'actualité et le factuel (news + encyclopédie),
+    pas le shopping ni le deep-web ; ~1-2 s de latence supplémentaire quand activée.
+
+### Technique
+- Version : `1.53` — SW cache : `ricard-ai-v53` — worker redéployé (route `/search`)
+- Vérifications : compilation Babel du fichier complet (414 Ko générés) + 9 contrôles de câblage,
+  route `/search` testée par curl (origines autorisées, URLs décodées, entités HTML rendues),
+  `searchWeb` testée de bout en bout (actualité, technique, repli termes réduits).
+
+---
+
 ## [1.52] — 2026-09-09 · ⚡ Streaming sur mobile : fin de l'attente des réponses complètes
 
 ### Corrigé
