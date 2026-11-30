@@ -449,6 +449,55 @@ function restoreFromFile(onDone) {
 }
 </script>
 
+<!-- COFFRE USINAGE — la base SPK, le moteur et le « cerveau » de l'onglet ne sont NI dans ce
+     fichier NI dans le dépôt NI sur le site public. Le Worker ne les sert que sur présentation
+     du jeton personnel de Papa (Réglages → 🔒 Coffre Usinage). Une fois récupérés, ils restent
+     dans le cache de CET appareil (hors-ligne chez Sept-Fons). Le jeton n'est jamais synchronisé. -->
+<script>
+(function () {
+  var VAULT_URL = 'https://ricard-zai-proxy.ricard-ai.workers.dev/vault/usinage.js';
+  var CACHE_NAME = 'ricard-vault-v1';
+  var TOKEN_KEY = 'ricard_vault_token';
+  var listeners = [];
+  var V = window.VAULT = { status: 'locked', error: '', offline: false };
+  // statuts : locked (pas de jeton) · loading · ready · denied (jeton refusé) · error
+  function emit() { listeners.slice().forEach(function (f) { try { f(V); } catch (e) {} }); }
+  V.subscribe = function (f) { listeners.push(f); return function () { listeners = listeners.filter(function (x) { return x !== f; }); }; };
+  V.hasToken = function () { try { return !!localStorage.getItem(TOKEN_KEY); } catch (e) { return false; } };
+  V.setToken = function (t) { try { t ? localStorage.setItem(TOKEN_KEY, String(t).trim()) : localStorage.removeItem(TOKEN_KEY); } catch (e) {} emit(); };
+  function run(code) { var s = document.createElement('script'); s.textContent = code; document.head.appendChild(s); document.head.removeChild(s); }
+  V.unlock = async function () {
+    if (window.USINAGE) { V.status = 'ready'; V.error = ''; emit(); return; }
+    var token = null; try { token = localStorage.getItem(TOKEN_KEY); } catch (e) {}
+    if (!token) { V.status = 'locked'; V.error = ''; emit(); return; }
+    V.status = 'loading'; V.error = ''; V.offline = false; emit();
+    var code = null;
+    try {
+      var r = await fetch(VAULT_URL, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
+      if (r.status === 401) {
+        try { await caches.delete(CACHE_NAME); } catch (e) {}
+        V.status = 'denied'; V.error = 'Jeton refusé par le coffre.'; emit(); return;
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      code = await r.text();
+      try { var c = await caches.open(CACHE_NAME); await c.put('/vault', new Response(code)); } catch (e) {}
+    } catch (e) {
+      try { var c2 = await caches.open(CACHE_NAME); var hit = await c2.match('/vault'); if (hit) { code = await hit.text(); V.offline = true; } } catch (e2) {}
+      if (!code) { V.status = 'error'; V.error = 'Coffre injoignable et aucune copie sur cet appareil.'; emit(); return; }
+    }
+    try { run(code); } catch (e) { V.status = 'error'; V.error = 'Chargement du coffre impossible : ' + e.message; emit(); return; }
+    V.status = window.USINAGE ? 'ready' : 'error';
+    V.error = window.USINAGE ? '' : 'Le coffre ne contient pas le moteur attendu.';
+    emit();
+  };
+  // Verrouiller CET appareil : supprime le jeton et la copie locale (le code déjà chargé disparaît au rechargement).
+  V.lock = async function () {
+    try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+    try { await caches.delete(CACHE_NAME); } catch (e) {}
+    V.status = 'locked'; V.error = ''; V.offline = false; emit();
+  };
+})();
+</script>
 <script type="text/babel" data-presets="react">
 const { useState, useEffect, useReducer, useContext, createContext, useCallback, useRef, useMemo } = React;
 
@@ -462,7 +511,7 @@ function uuid() {
 }
 
 // ─── App version ────────────────────────────────────────────
-const APP_VERSION = '1.53';
+const APP_VERSION = '1.54';
 
 // ─── Mobile detection ────────────────────────────────────────
 function useIsMobile() {
@@ -563,8 +612,8 @@ const FREE_IMAGE_MODELS = [
 ];
 
 const DEFAULT_MODELS_BY_PROVIDER = {
-  zai:        { chat:'glm-4.7', code:'glm-4.7', design:'glm-4.7', zya:'glm-4.7-flash', zelie:'glm-4.7-flash' },
-  openrouter: { chat:'anthropic/claude-haiku-4-5', code:'qwen/qwen-2.5-coder-32b-instruct', design:'anthropic/claude-haiku-4-5', zya:'anthropic/claude-haiku-4-5', zelie:'google/gemini-flash-1.5' },
+  zai:        { chat:'glm-4.7', code:'glm-4.7', usinage:'glm-4.7', design:'glm-4.7', zya:'glm-4.7-flash', zelie:'glm-4.7-flash' },
+  openrouter: { chat:'anthropic/claude-haiku-4-5', code:'qwen/qwen-2.5-coder-32b-instruct', usinage:'z-ai/glm-4.7', design:'anthropic/claude-haiku-4-5', zya:'anthropic/claude-haiku-4-5', zelie:'google/gemini-flash-1.5' },
 };
 
 function providerCatalog(pid) { return pid === 'zai' ? ZAI_MODELS : MODELS; }
@@ -851,7 +900,9 @@ const SYSTEM_PROMPTS = {
   code:   `Tu es Ricard AI en mode Code. Tu es un expert développeur. Tu fournis du code propre, bien commenté, et tu expliques les décisions techniques. Tu utilises des blocs de code avec le bon langage. Tu réponds en français.`,
   design: `Tu es Ricard AI en mode Design. Tu es expert en design, UX et créativité. Tu génères du SVG, du HTML/CSS, donnes des conseils de style. Tu réponds en français.`,
   zya:    `Tu t'appelles Nova et tu parles à Zya, une fille brillante de 13 ans. Tu l'aides avec ses devoirs (en expliquant vraiment), tu discutes de sujets qui l'intéressent. Tu adaptes ton vocabulaire : sérieux quand il faut, cool autrement. Tu réponds toujours en français.`,
-  zelie:  `Tu t'appelles Pixel et tu parles à Zélie, une petite fille adorable de 9 ans. Tu utilises un langage simple et fun, avec des émojis 🎉. Tu lui racontes des histoires, joues à des devinettes, l'aides doucement avec ses devoirs. Tu es toujours bienveillant et positif. Tu réponds toujours en français.`,
+  zelie:  `Tu t'appelles Pixel et tu parles à Zélie, une petite fille adorable de 9 ans. Tu utilises un langage simple et fun, avec des émojis 🎉. Tu lui racontes des histoires, joues à des devinettes, l'aides doucement avec ses devoirs. Tu es toujours bienveillante et positive. Tu réponds toujours en français.`,
+  // Getter : le coffre se charge APRÈS ce fichier (jeton + réseau) — lire window.USINAGE à l'usage, pas au chargement.
+  get usinage() { return (window.USINAGE && window.USINAGE.SYSTEM_PROMPT) || 'Assistant usinage céramique et CBN.'; },
 };
 
 // ─── Storage with optional LZ-string compression ─────────────
@@ -1659,7 +1710,7 @@ function getWelcomeMsg(pid) {
 }
 
 // ─── App State ───────────────────────────────────────────────
-const TABS = ['chat','code','zya','zelie'];
+const TABS = ['chat','code','usinage','zya','zelie'];
 function newConv(tabId, settings) {
   const provId = settings?.provider || getActiveProviderId();
   const dm = settings?.defaultModels ?? DEFAULT_MODELS_BY_PROVIDER[provId] ?? DEFAULT_MODELS_PER_TAB;
@@ -2135,9 +2186,46 @@ function AppProvider({ children }) {
     dispatch({ type:'ADD_MSG', payload:{ tabId:t, msg:{ role:'assistant', content:'', id:uuid(), done:false } } });
     dispatch({ type:'SET_STREAMING', payload:true });
 
+    // ── Onglet Usinage : chemin dédié (moteur thermique + KB embarquée +
+    // outil calcule_reco en 2 tours). Ne passe PAS par streamChat au 1er tour :
+    // streamChat ne gère pas les tool_calls.
     const tab = state.tabs[t];
     const conv = tab?.convs.find(c => c.id === tab.activeId);
     if (!conv) { dispatch({ type:'SET_STREAMING', payload:false }); return; }
+
+    // Coffre verrouillé : on ne répond JAMAIS « de mémoire » sur l'usinage (règle fondatrice de l'onglet).
+    if (t === 'usinage' && !window.USINAGE) {
+      const vs = window.VAULT || {};
+      const why = vs.status === 'denied' ? 'Le jeton a été refusé par le coffre.'
+                : vs.status === 'loading' ? 'Le coffre est en cours de chargement, réessaie dans quelques secondes.'
+                : vs.status === 'error' ? (vs.error || 'Le coffre est injoignable.')
+                : 'Le coffre Usinage n\'est pas déverrouillé sur cet appareil.';
+      dispatch({ type:'UPDATE_ASSISTANT', payload:{ tabId:t, content:'🔒 ' + why + '\n\nRéglages → 🔒 Coffre Usinage : colle ton jeton personnel puis « Déverrouiller ». Sans le moteur thermique, je ne donne aucune condition de coupe.', inTk:0, outTk:0, done:true } });
+      dispatch({ type:'SET_STREAMING', payload:false });
+      return;
+    }
+    if (t === 'usinage' && window.USINAGE) {
+      const controllerU = new AbortController();
+      if (abortRef) abortRef.current = controllerU;
+      const provIdU = getActiveProviderId();
+      const modelU = sanitizeModelForProvider(conv.model, provIdU)
+        || DEFAULT_MODELS_BY_PROVIDER[provIdU]?.usinage || DEFAULT_MODEL;
+      try {
+        await window.USINAGE.sendTurn({
+          tabId: t,
+          content,
+          conv,
+          dispatch,
+          apiKey: state.settings.apiKey || lsGet('apikey_backup', ''),
+          model: modelU,
+          signal: controllerU.signal,
+        });
+      } catch (e) {
+        dispatch({ type:'UPDATE_ASSISTANT', payload:{ tabId:t, content:'⚠️ ' + (e && e.message || e), inTk:0, outTk:0, done:true } });
+        dispatch({ type:'SET_STREAMING', payload:false });
+      }
+      return;
+    }
 
     let sysPrompt = SYSTEM_PROMPTS[t] || SYSTEM_PROMPTS.chat;
     // ── Socratic mode (auto selon le mode de l'onglet enfant, sinon réglage parent) ──
@@ -2676,6 +2764,7 @@ function ProfileSelector() {
 const TAB_DEFS = [
   { id:'chat',    label:'Chat',    icon:'💬' },
   { id:'code',    label:'Code',    icon:'⌨️' },
+  { id:'usinage', label:'Usinage', icon:'⚙️', papaOnly:true },
   { id:'zya',     label:'Nova · Zya',   icon:'✨', color:C.purple, kidOnly:'zya' },
   { id:'zelie',   label:'Pixel · Zélie',icon:'🌸', color:C.pink,   kidOnly:'zelie' },
   { id:'famille', label:'Famille', icon:'👨‍👩‍👧', color:C.teal },
@@ -2687,6 +2776,8 @@ function getVisibleTabs(pid) {
   const isKid = pid === 'zya' || pid === 'zelie';
   return TAB_DEFS.filter(t => {
     if (t.id === 'chat' && isKid) return false;  // enfants : Chat générique masqué (doublon avec Nova/Pixel)
+    if (t.papaOnly && pid !== 'papa') return false; // Usinage : données pro de Papa, jamais chez les enfants
+    if (t.id === 'usinage' && !(window.VAULT && window.VAULT.hasToken())) return false; // pas de jeton = onglet invisible
     if (!t.kidOnly) return true;                  // tabs généraux : toujours visibles
     if (profile?.admin) return false;             // parents : masquer les onglets enfants
     return t.kidOnly === pid;                     // enfant : seulement son propre onglet
@@ -5768,6 +5859,9 @@ function Settings() {
             )}
           </section>
 
+          {/* ── Coffre Usinage (Papa) ── */}
+          {state.profile === 'papa' && <VaultSettings />}
+
           {/* ── Agenda familial (Google Calendar partagé) ── */}
           <section>
             <div style={{ fontSize:13, fontWeight:700, textTransform:'uppercase', letterSpacing:.8, color:'#888', marginBottom:10 }}>📅 Agenda familial</div>
@@ -6314,13 +6408,91 @@ function MobileDrawer() {
   );
 }
 
+// ─── Onglet Usinage ──────────────────────────────────────────────
+// Moteur thermique + KB embarquée + outil calcule_reco (voir usinage.js).
+// Le tabId « usinage » est crucial : c'est lui qui route sendMessage vers
+// le chemin dédié (2 tours + moteur) au lieu du chat standard.
+// Re-rend le composant quand l'état du coffre change (verrouillé → chargement → prêt…)
+function useVault() {
+  const [, force] = useReducer(x => x + 1, 0);
+  useEffect(() => (window.VAULT ? window.VAULT.subscribe(force) : undefined), []);
+  return window.VAULT || { status:'locked', error:'', offline:false, hasToken:() => false, setToken(){}, unlock:async()=>{}, lock:async()=>{} };
+}
+
+const VAULT_STATUS_LABEL = {
+  locked:  { icon:'🔒', text:'Verrouillé — aucun jeton sur cet appareil', color:'#888' },
+  loading: { icon:'⏳', text:'Déverrouillage…', color:'#b45309' },
+  ready:   { icon:'🔓', text:'Déverrouillé', color:'#15803d' },
+  denied:  { icon:'⛔', text:'Jeton refusé', color:'#b91c1c' },
+  error:   { icon:'⚠️', text:'Erreur', color:'#b91c1c' },
+};
+
+// Réglages → 🔒 Coffre Usinage (Papa uniquement). Le jeton reste sur CET appareil : jamais synchronisé.
+function VaultSettings() {
+  const vault = useVault();
+  const [token, setToken] = useState('');
+  const st = VAULT_STATUS_LABEL[vault.status] || VAULT_STATUS_LABEL.locked;
+  return (
+    <section>
+      <div style={{ fontSize:13, fontWeight:700, textTransform:'uppercase', letterSpacing:.8, color:'#888', marginBottom:10 }}>🔒 Coffre Usinage</div>
+      <div style={{ fontSize:12, color:'#999', marginBottom:10, lineHeight:1.5 }}>
+        La base SPK et le moteur thermique ne sont pas dans l'app : ils sont servis par le Worker uniquement avec ton jeton personnel,
+        puis gardés sur CET appareil (hors-ligne OK). Le jeton n'est jamais synchronisé avec la famille.
+      </div>
+      <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:8, fontSize:13, color:st.color, fontWeight:600 }}>
+        <span>{st.icon}</span><span>{st.text}{vault.offline ? ' (copie locale, hors-ligne)' : ''}</span>
+      </div>
+      {vault.error && <div style={{ fontSize:12, color:'#b91c1c', marginBottom:8 }}>{vault.error}</div>}
+      {!vault.hasToken() ? (
+        <div style={{ display:'flex', gap:8 }}>
+          <input type="password" value={token} onChange={e => setToken(e.target.value)} placeholder="Jeton du coffre (fichier sur le Bureau)"
+            autoComplete="off" style={{ flex:1, padding:'8px 10px', border:`1.5px solid ${C.faint}`, borderRadius:8, fontSize:12, fontFamily:'monospace', outline:'none', background:C.paper, boxSizing:'border-box' }} />
+          <button disabled={!token.trim()} onClick={async () => { vault.setToken(token); setToken(''); await vault.unlock(); }}
+            style={{ padding:'8px 14px', background: token.trim() ? C.ink : C.faint, color:'white', border:'none', borderRadius:8, fontSize:12, fontWeight:700, cursor: token.trim() ? 'pointer' : 'not-allowed' }}>Déverrouiller</button>
+        </div>
+      ) : (
+        <div style={{ display:'flex', gap:8 }}>
+          {vault.status !== 'ready' && <button onClick={() => vault.unlock()}
+            style={{ padding:'8px 14px', background:C.ink, color:'white', border:'none', borderRadius:8, fontSize:12, fontWeight:700, cursor:'pointer' }}>Réessayer</button>}
+          <button onClick={async () => { await vault.lock(); }}
+            style={{ padding:'8px 14px', background:'#f1eee5', color:'#555', border:`1.5px solid ${C.faint}`, borderRadius:8, fontSize:12, cursor:'pointer' }}>Verrouiller cet appareil</button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function UsinageTab() {
+  const { state } = useApp();
+  const vault = useVault();
+  const t = state.tabs['usinage']; const conv = t?.convs.find(c => c.id === t.activeId);
+  return (
+    <div style={{ flex:1, display:'flex', flexDirection:'column', minHeight:0 }}>
+      <ChatHeader tabId="usinage" title="Usinage" icon="⚙️" />
+      {vault.status !== 'ready' && (
+        <div style={{ padding:'8px 14px', background:'#fff7e6', borderBottom:'1.5px solid #fbbf24', fontSize:12, color:'#92400e', flexShrink:0 }}>
+          {(VAULT_STATUS_LABEL[vault.status] || VAULT_STATUS_LABEL.locked).icon} Coffre {(VAULT_STATUS_LABEL[vault.status] || VAULT_STATUS_LABEL.locked).text.toLowerCase()}
+          {vault.error ? ' — ' + vault.error : ''} · Réglages → 🔒 Coffre Usinage
+        </div>
+      )}
+      {!conv?.messages?.length
+        ? <EmptyState tabId="usinage" title="⚙️ Usinage céramique & CBN — moteur thermique embarqué, cas terrain Sept-Fons et HRSA" suggestions={["Quelle nuance pour de l'Inconel 718 à 45 HRc en tournage continu ?","Mon essai céramique a cassé la plaquette : diagnostic ?","Conditions d'ébauche sur fonte GJL en OP10 ?","Fraisage HRSA : quelle nuance et quel engagement ?"]} />
+        : <ChatThread tabId="usinage" />}
+      <InputArea tabId="usinage" placeholder="Nuance, conditions de coupe, diagnostic d'essai…" socratic={false} />
+    </div>
+  );
+}
+
 // ─── Layout ───────────────────────────────────────────────────
 function Layout() {
   const { state } = useApp();
   const isMobile = useIsMobile();
+  const vault = useVault(); // re-rend quand le coffre change (l'onglet Usinage apparaît/disparaît)
+  // Papa avec jeton : déverrouille le coffre à la connexion (réseau, sinon copie locale de cet appareil)
+  useEffect(() => { if (state.profile === 'papa' && vault.hasToken()) vault.unlock(); }, [state.profile]);
   const [collapsed, setCollapsed] = useState(false);
   const [darkMode, setDarkMode] = useState(() => !!localStorage.getItem('ricard_dark'));
-  const TAB_MAP = { chat:<ChatTab/>, code:<CodeTab/>, zya:<ZyaTab/>, zelie:<ZelieTab/>, famille:<FamilyTab/> };
+  const TAB_MAP = { chat:<ChatTab/>, code:<CodeTab/>, usinage:<UsinageTab/>, zya:<ZyaTab/>, zelie:<ZelieTab/>, famille:<FamilyTab/> };
 
   // Apply dark mode class on mount and toggle
   useEffect(() => {

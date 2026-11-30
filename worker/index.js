@@ -3,6 +3,27 @@
 // ce qui bloque tout appel navigateur direct. Ce Worker relaie les
 // requêtes en ajoutant les headers CORS manquants.
 // La clé API transite en header Authorization, jamais stockée.
+//
+// COFFRE USINAGE : la base SPK + le moteur thermique + le « cerveau » de l'onglet Usinage
+// ne sont NI dans le dépôt NI sur le site public. Ils sont générés localement par
+// SPK-Usinage/ricard/build-vault.js (fichier ./vault-data.js, gitignoré) et embarqués dans
+// ce Worker, qui ne les sert que sur présentation du jeton secret VAULT_TOKEN :
+//   cd SPK-Usinage/ricard && node build-vault.js
+//   cd Ricard-AI/worker   && npx wrangler secret put VAULT_TOKEN && npx wrangler deploy
+import VAULT from './vault-data.js';
+
+// Comparaison à temps constant (via SHA-256) pour ne rien laisser fuiter par le timing.
+async function safeEqual(a, b) {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(String(a))),
+    crypto.subtle.digest('SHA-256', enc.encode(String(b))),
+  ]);
+  const x = new Uint8Array(ha), y = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
 
 const ALLOWED_ORIGINS = [
   'https://ricard-ai.surge.sh',
@@ -25,7 +46,7 @@ const CORS_HEADERS = {
 };
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const origin = request.headers.get('Origin') || '';
     const cors = corsHeaders(origin);
 
@@ -54,11 +75,28 @@ export default {
       });
     }
 
+    const incoming = new URL(request.url);
+
+    // ── Route /vault/usinage.js : le coffre (jeton obligatoire, jamais mis en cache) ──
+    if (incoming.pathname === '/vault/usinage.js') {
+      const auth = request.headers.get('Authorization') || '';
+      const given = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      const ok = !!env.VAULT_TOKEN && given.length > 0 && await safeEqual(given, env.VAULT_TOKEN);
+      if (!ok) {
+        return new Response(JSON.stringify({ error: { code: 'COFFRE_VERROUILLE', message: 'Jeton absent ou invalide.' } }), {
+          status: 401, headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        });
+      }
+      return new Response(VAULT, {
+        status: 200,
+        headers: { ...cors, 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
+      });
+    }
+
     // ── Route /search : actualités web relayées (accès web pour l'app, sans clé) ──
     // Les moteurs classiques (DDG, Bing HTML, Mojeek) Challenge ou servent du contenu
     // bidon aux IP datacenter. Les flux RSS, conçus pour les machines, passent et
     // renvoient des résultats pertinents : Bing News RSS + Google News RSS.
-    const incoming = new URL(request.url);
     if (incoming.pathname === '/search') {
       const q = incoming.searchParams.get('q') || '';
       const jsonResp = (payload, engine) => new Response(JSON.stringify(payload), {
@@ -135,6 +173,10 @@ export default {
     const headers = new Headers();
     headers.set('Authorization', request.headers.get('Authorization') || '');
     headers.set('Content-Type', request.headers.get('Content-Type') || 'application/json');
+    // Z.AI (WAF) renvoie un 405 HTML aux requêtes sans identité de navigateur sur /api/paas/v4
+    // (constaté le 30/11/2026 : direct = 401 normal, via Worker = 405). On présente un UA/Accept usuels.
+    headers.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36');
+    headers.set('Accept', request.headers.get('Accept') || '*/*');
 
     const init = {
       method: request.method,

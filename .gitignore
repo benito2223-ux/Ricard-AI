@@ -1,0 +1,10 @@
+# Coffre Usinage : JAMAIS dans le dépôt (données SPK confidentielles)
+usinage-core.js
+usinage-kb.js
+usinage.js
+build-usinage.js
+worker/vault-data.js
+# Artefacts locaux
+.deploy/
+worker/.wrangler/
+node_modules/

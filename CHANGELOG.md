@@ -5,6 +5,31 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/).
 
 ---
 
+## [1.54] — 2026-11-30 · 🔒 Coffre Usinage : plus rien de confidentiel dans le dépôt ni sur le site
+
+### Sécurité (correctif prioritaire)
+- **Les fichiers de l'onglet Usinage (base de connaissance, moteur de calcul, « cerveau ») étaient
+  publiés en clair** sur le site et sur le dépôt GitHub public depuis le 09/11/2026. Ils en sont retirés :
+  - le site est republié depuis une **liste blanche** de fichiers (`deploy.sh`) avec garde-fous qui
+    refusent de publier si du contenu du coffre se glisse dans le paquet ; l'ancien domaine Surge a été
+    purgé (`teardown`) pour supprimer toutes les anciennes révisions ;
+  - le commit fautif est réécrit (le dépôt ne contient plus ces fichiers ; `.gitignore` les exclut).
+- **Nouveau modèle : le coffre.** Le contenu est généré localement (hors dépôt), embarqué dans le Worker
+  Cloudflare et servi sur `GET /vault/usinage.js` **uniquement avec un jeton secret** (comparaison à temps
+  constant, `Cache-Control: no-store`). L'app le charge après connexion de Papa si un jeton est présent
+  (Réglages → 🔒 Coffre Usinage) et le garde dans le cache de **cet appareil** (hors-ligne OK, copie
+  supprimée par « Verrouiller cet appareil »). Le jeton n'est jamais synchronisé (pas dans Firebase).
+- Onglet Usinage **invisible sans jeton** ; coffre verrouillé → l'onglet refuse de répondre au lieu de
+  donner des conditions de coupe « de mémoire ».
+- Le service worker ne précache plus ces fichiers et purge les anciennes copies.
+
+### Technique
+- Worker : route `/vault/usinage.js`, en-têtes `User-Agent`/`Accept` ajoutés au relais Z.AI (essai de
+  correctif du 405 sur `/api/paas/v4`).
+- Version : `1.54` — SW cache : `ricard-ai-v55`.
+
+---
+
 ## [1.53] — 2026-09-16 · 📋 Collage d'images + 🌐 Accès internet pour l'IA
 
 ### Ajouté
