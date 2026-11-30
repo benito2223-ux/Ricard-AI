@@ -5,6 +5,34 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/).
 
 ---
 
+## [1.55] — 2026-11-30 · ⚡ Z.AI : fin des échecs aléatoires (file d'attente, repli de modèle, vrais messages d'erreur)
+
+### Corrigé
+- **Échecs « au hasard » avec un abonnement GLM Coding Plan.** Le palier Lite n'accepte qu'**une requête à
+  la fois** ; le chat, l'extraction de mémoire, les résumés et la comparaison de modèles partaient en
+  parallèle et se faisaient refuser (codes 1302 / 1305). Nouvelle **file d'attente** : sur Coding Plan une
+  seule requête Z.AI est en vol, le chat passe avant les tâches de fond, et le bouton Stop fonctionne aussi
+  pendant l'attente. Sans Coding Plan (OpenRouter, Z.AI pay-as-you-go) : comportement inchangé.
+- **`glm-4.7-flash` refusé (429 / 1305)** : c'est le modèle par défaut de Nova, Pixel et de la mémoire auto.
+  **Repli automatique** immédiat : flash → `glm-4.7` → `glm-4.6` (mêmes familles pour la vision). Aucun repli
+  quand le problème est un quota (un autre modèle n'y changerait rien).
+- Plus de nouvelles tentatives inutiles sur un quota / un forfait expiré / un solde nul.
+
+### Amélioré
+- **Messages d'erreur lisibles** construits sur les codes officiels Z.AI : forfait expiré (1309), modèle non
+  inclus dans l'abonnement (1311), quotas 5 h / 7 jours / hebdo / mensuel (1308, 1310, 1316–1321), politique
+  d'usage équitable (1313), solde (1113), surcharge (1305), clé invalide (1000/1001/1003), contenu filtré
+  (1301), prompt trop long (1261), 405. Le code HTTP/Z.AI reste affiché en petit pour le diagnostic.
+- Les 3 appels de fond (mémoire, résumé WhatsApp, fiches de révision) passent par la file.
+
+### Technique
+- `streamChat` = file + repli autour de `_streamChatRaw` ; `gatedFetch` / `bgFetch` ; `describeApiError`.
+- Testé en navigateur contre un faux Z.AI : 1 requête max en vol, priorité premier plan, Stop en attente,
+  chaîne de repli, absence de repli sur 1308.
+- Version : `1.55` — SW cache : `ricard-ai-v56`.
+
+---
+
 ## [1.54] — 2026-11-30 · 🔒 Coffre Usinage : plus rien de confidentiel dans le dépôt ni sur le site
 
 ### Sécurité (correctif prioritaire)

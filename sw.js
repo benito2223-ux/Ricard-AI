@@ -2,7 +2,7 @@
 // Rôle : satisfaire les critères PWA installable sur Chrome/Android
 // Ne jamais interférer avec le chargement de l'app
 
-const CACHE = 'ricard-ai-v55';
+const CACHE = 'ricard-ai-v56';
 
 // Le COFFRE USINAGE (base SPK + moteur) n'est plus un fichier du site : il est récupéré avec
 // un jeton et stocké par la page dans le cache « ricard-vault-* » de CET appareil

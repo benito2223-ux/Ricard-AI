@@ -511,7 +511,7 @@ function uuid() {
 }
 
 // ─── App version ────────────────────────────────────────────
-const APP_VERSION = '1.54';
+const APP_VERSION = '1.55';
 
 // ─── Mobile detection ────────────────────────────────────────
 function useIsMobile() {
@@ -1104,10 +1104,93 @@ function extractContent(raw) {
 // Codes d'erreur Z.AI (GLM) de surcharge/rate-limit temporaire → retry avec backoff.
 // Voir docs.z.ai/devpack/usage-policy : 1302 = rate limit, 1305 = service surchargé.
 function isRateLimitedResp(status, errBody) {
-  if (status === 429) return true;
   const code = errBody?.error?.code;
+  // Quota / forfait / solde : réessayer immédiatement ne sert à rien (la fenêtre se renouvelle plus tard)
+  if (/^(1113|1308|1309|1310|1311|1313|13(1[6-9]|2[01]))$/.test(String(code ?? ''))) return false;
+  if (status === 429) return true;
   return code === '1302' || code === '1305';
 }
+
+// ─── Z.AI : messages d'erreur lisibles (codes officiels docs.z.ai/api-reference/api-code) ───
+// Le texte brut de Z.AI (parfois en chinois : « 身份验证失败 ») ne dit rien à l'utilisateur.
+function describeApiError(status, body, model) {
+  const code = String(body?.error?.code ?? '');
+  const raw = body?.error?.message || '';
+  const q = n => code === String(n);
+  let hint = '';
+  if (q(1000) || q(1001)) hint = 'Clé API refusée par Z.AI (authentification échouée). Vérifie la clé dans Réglages.';
+  else if (q(1003)) hint = 'Clé API expirée : régénère-la sur z.ai puis colle-la dans Réglages.';
+  else if (q(1113)) hint = 'Solde insuffisant ou aucun forfait actif sur ce compte Z.AI.';
+  else if (q(1211)) hint = `Modèle inconnu pour Z.AI (${model}). Choisis un autre modèle.`;
+  else if (q(1261)) hint = 'Conversation trop longue pour ce modèle : raccourcis ton message ou démarre une nouvelle conversation.';
+  else if (q(1301)) hint = 'Contenu refusé par le filtre de sécurité de Z.AI : reformule ta demande.';
+  else if (q(1302)) hint = 'Trop de requêtes à la fois pour ton forfait : patiente quelques secondes.';
+  else if (q(1305)) hint = `Le modèle ${model} est temporairement surchargé côté Z.AI. Réessaie dans un instant ou choisis un autre modèle.`;
+  else if (q(1308)) hint = 'Quota de ton abonnement Z.AI atteint pour la période en cours : il se renouvelle à la date indiquée par Z.AI.';
+  else if (q(1309)) hint = 'Ton abonnement GLM Coding Plan a expiré : renouvelle-le sur z.ai.';
+  else if (q(1310)) hint = 'Quota hebdomadaire/mensuel de ton abonnement épuisé : attends la réinitialisation.';
+  else if (q(1311)) hint = `Ton abonnement n'inclut pas le modèle ${model} : choisis un autre modèle (ex. GLM-4.7).`;
+  else if (q(1313)) hint = 'Z.AI a limité la fréquence de tes requêtes (politique d\'usage équitable du forfait) : réduis l\'usage simultané.';
+  else if (/^13(1[6-9]|2[01])$/.test(code)) hint = 'Limite de ton forfait atteinte (fenêtre de 5 heures ou de 7 jours) sans usage supplémentaire possible : attends la réinitialisation.';
+  else if (status === 405 && !code) hint = 'Z.AI a refusé la requête (405) : mauvais chemin pour ce type de clé. Si tu as un abonnement Coding Plan, coche « Coding Plan » dans Réglages.';
+  else if (status === 429) hint = 'Z.AI limite les requêtes pour l\'instant : réessaie dans un instant.';
+  if (!hint) return `[HTTP ${status}] ${raw || 'Erreur sans message'}`;
+  return `${hint}\n\n_(HTTP ${status}${code ? ' · code ' + code : ''})_`;
+}
+// Quand un autre modèle a des chances de passer (surcharge, limite de débit, modèle non inclus dans le plan)
+function apiErrorMeta(status, body) {
+  const code = String(body?.error?.code ?? '');
+  const quota = /^(1113|1308|1309|1310|1313|13(1[6-9]|2[01]))$/.test(code); // un autre modèle ne changerait rien
+  return { status, code, fallbackable: !quota && (['1305','1302','1311','1211'].includes(code) || (status === 429 && !code)) };
+}
+// Repli automatique (Z.AI) : le modèle demandé est refusé/surchargé → le suivant, moins sujet aux 1305.
+const ZAI_FALLBACK = {
+  'glm-4.7-flash':'glm-4.7', 'glm-4.5-flash':'glm-4.7', 'glm-5.3-flash':'glm-4.7', 'glm-4.5-air':'glm-4.7',
+  'glm-5.3':'glm-4.7', 'glm-5.2':'glm-4.7', 'glm-4.7':'glm-4.6', 'glm-4.6v-flash':'glm-4.6v', 'glm-4.5v':'glm-4.6v',
+};
+
+// ─── File d'attente Z.AI ───────────────────────────────────────
+// Le palier Lite du Coding Plan n'accepte qu'UNE requête à la fois (docs.z.ai/devpack/usage-policy) :
+// le chat, la mémoire auto, les résumés et la comparaison de modèles en parallèle se faisaient
+// concurrence et échouaient au hasard (1302/1305). On les sérialise ; le premier plan passe avant
+// l'arrière-plan. Hors Coding Plan (OpenRouter, Z.AI pay-as-you-go) : aucune limite, comportement inchangé.
+const _gate = { active: 0, fg: [], bg: [] };
+function _gateLimit() {
+  try {
+    const s = lsGet('settings', {}) || {};
+    const prov = (s.provider && PROVIDERS[s.provider]) ? s.provider : guessProviderFromKey(s.apiKey);
+    if (prov === 'zai' && s.zaiCodingPlan) return 1;
+  } catch {}
+  return Infinity;
+}
+function _gatePump() {
+  const lim = _gateLimit();
+  while (_gate.active < lim) { const w = _gate.fg.shift() || _gate.bg.shift(); if (!w) break; w.grant(); }
+}
+function acquireGate({ background = false, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const grant = () => {
+      _gate.active++;
+      let released = false;
+      const release = () => { if (released) return; released = true; clearTimeout(timer); _gate.active--; _gatePump(); };
+      const timer = setTimeout(release, 180000); // filet de sécurité : jamais de file bloquée
+      resolve(release);
+    };
+    if (_gate.active < _gateLimit()) { grant(); return; }
+    const w = { grant };
+    (background ? _gate.bg : _gate.fg).push(w);
+    signal?.addEventListener?.('abort', () => {
+      _gate.fg = _gate.fg.filter(x => x !== w); _gate.bg = _gate.bg.filter(x => x !== w);
+      reject(new DOMException('Aborted', 'AbortError'));
+    }, { once: true });
+  });
+}
+async function gatedFetch(url, init, opts) {
+  const release = await acquireGate({ background: false, ...(opts || {}), signal: init?.signal });
+  try { return await fetch(url, init); } finally { release(); }
+}
+// Appels secondaires (mémoire, résumés, fiches) : passent APRÈS le chat en cours
+const bgFetch = (url, init) => gatedFetch(url, init, { background: true });
 
 // Un fetch qui échoue AVANT toute réponse (TypeError) n'a rien à voir avec la clé API : c'est
 // réseau, CORS ou un filtrage local. Afficher « vérifiez votre clé » dans ce cas envoie sur une
@@ -1120,7 +1203,38 @@ function networkErrorMsg(err, url, voie) {
        + `(pare-feu, VPN, antivirus, DNS), ou origine non autorisée par le proxy.`;
 }
 
-async function streamChat({ apiKey, model, messages, onChunk, onDone, onError, signal }) {
+// streamChat = file d'attente + repli de modèle autour de la voie réseau (_streamChatRaw).
+async function streamChat(args) {
+  const { model, onChunk, onDone, onError, signal } = args;
+  let release;
+  try { release = await acquireGate({ signal }); } catch { return; } // Stop pressé pendant l'attente
+  try {
+    const tried = new Set();
+    let cur = model, emitted = false;
+    while (true) {
+      tried.add(cur);
+      let err = null;
+      // Un modèle de secours existe : inutile d'épuiser les 3 essais (4,5 s) sur le modèle surchargé
+      const hasBackup = getActiveProviderId() === 'zai' && !!ZAI_FALLBACK[cur] && !tried.has(ZAI_FALLBACK[cur]);
+      await _streamChatRaw({
+        ...args, model: cur, fastFail: hasBackup,
+        onChunk: (d, full) => { emitted = true; onChunk?.(d, full); },
+        onDone,
+        onError: (msg, meta) => { err = { msg, meta }; },
+      });
+      if (!err) return;
+      const next = (!emitted && err.meta?.fallbackable && getActiveProviderId() === 'zai') ? ZAI_FALLBACK[cur] : null;
+      if (next && !tried.has(next) && !signal?.aborted) {
+        console.warn(`[Z.AI] ${cur} refusé (code ${err.meta.code || err.meta.status}) → repli sur ${next}`);
+        cur = next; continue;
+      }
+      onError?.(err.msg);
+      return;
+    }
+  } finally { release(); }
+}
+
+async function _streamChatRaw({ apiKey, model, messages, onChunk, onDone, onError, signal, fastFail }) {
   const prov = getActiveProvider();
   const HEADERS = {
     'Authorization': `Bearer ${apiKey}`,
@@ -1158,10 +1272,10 @@ async function streamChat({ apiKey, model, messages, onChunk, onDone, onError, s
     if (!resp.ok) {
       let msg = '', errBody = null;
       try { errBody = await resp.json(); msg = errBody.error?.message || ''; } catch {}
-      if (isRateLimitedResp(resp.status, errBody) && attempt < 2) continue; // retry silencieux
+      if (isRateLimitedResp(resp.status, errBody) && attempt < 2 && !fastFail) continue; // retry silencieux
       // Codes pouvant traduire un refus du streaming → tenter le JSON sur mobile
       if (isMobileUA && [400, 404, 422].includes(resp.status)) break;
-      onError?.(`[HTTP ${resp.status}] ${msg || 'Erreur sans message'}`);
+      onError?.(describeApiError(resp.status, errBody, model), apiErrorMeta(resp.status, errBody));
       return;
     }
     const reader = resp.body.getReader();
@@ -1222,8 +1336,8 @@ async function streamChat({ apiKey, model, messages, onChunk, onDone, onError, s
       if (!resp.ok) {
         let msg = '', errBody = null;
         try { errBody = await resp.json(); msg = errBody.error?.message || ''; } catch {}
-        if (isRateLimitedResp(resp.status, errBody) && attempt < 2) continue; // retry silencieux
-        onError?.(`[HTTP ${resp.status}] ${msg || 'Erreur sans message'}`); return;
+        if (isRateLimitedResp(resp.status, errBody) && attempt < 2 && !fastFail) continue; // retry silencieux
+        onError?.(describeApiError(resp.status, errBody, model), apiErrorMeta(resp.status, errBody)); return;
       }
       try {
         rawText = await resp.text();
@@ -1522,19 +1636,26 @@ Règles :
 Réponds UNIQUEMENT avec ce JSON, rien d'autre : {"facts": ["fait 1", "fait 2"], "supersede": ["id-fait-obsolète"]} ou {"facts": [], "supersede": []}`;
   const prov = getActiveProvider();
   try {
-    const resp = await fetch(prov.chatUrl(), {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json', ...prov.extraHeaders },
-      body: JSON.stringify({
-        model: prov.id === 'zai' ? 'glm-4.7-flash' : 'openai/gpt-4o-mini',
-        messages: [
-          { role:'system', content: sys },
-          { role:'user', content: `Utilisateur : ${(userMsg || '').slice(0, 800)}\n\nRéponse : ${(assistantMsg || '').slice(0, 800)}` },
-        ],
-        stream: false,
-      }),
-    });
-    if (!resp.ok) return { facts: [], supersede: [] };
+    // Z.AI : glm-4.7-flash (gratuit) d'abord, puis glm-4.7 s'il est refusé/surchargé (1305 fréquent en Coding Plan).
+    // Tâche de fond : bgFetch la fait passer APRÈS le chat en cours (palier Lite = 1 requête à la fois).
+    const models = prov.id === 'zai' ? ['glm-4.7-flash', 'glm-4.7'] : ['openai/gpt-4o-mini'];
+    let resp = null;
+    for (const mdl of models) {
+      resp = await bgFetch(prov.chatUrl(), {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json', ...prov.extraHeaders },
+        body: JSON.stringify({
+          model: mdl,
+          messages: [
+            { role:'system', content: sys },
+            { role:'user', content: `Utilisateur : ${(userMsg || '').slice(0, 800)}\n\nRéponse : ${(assistantMsg || '').slice(0, 800)}` },
+          ],
+          stream: false,
+        }),
+      });
+      if (resp.ok) break;
+    }
+    if (!resp || !resp.ok) return { facts: [], supersede: [] };
     const data = await resp.json();
     const raw = data.choices?.[0]?.message?.content || '';
     const parsed = extractJsonObj(raw);
@@ -3374,7 +3495,7 @@ function ChatThread({ tabId }) {
     const convText = messages.map(m => `${m.role === 'user' ? 'Moi' : 'IA'}: ${m.content || ''}`).join('\n\n').slice(0, 5000);
     try {
       const prov = getActiveProvider();
-      const resp = await fetch(prov.chatUrl(), {
+      const resp = await bgFetch(prov.chatUrl(), {
         method:'POST',
         headers:{ 'Authorization':`Bearer ${apiKey}`, 'Content-Type':'application/json' },
         body: JSON.stringify({
@@ -4088,7 +4209,7 @@ function FlashcardsModal({ conv, apiKey, onClose }) {
     if (!msgs.length) { setError('Pas de conversation à analyser.'); setLoading(false); return; }
     const convText = msgs.map(m => `${m.role === 'user' ? 'Zya' : 'Nova'}: ${m.content || ''}`).join('\n\n').slice(0, 5000);
     const prov = getActiveProvider();
-    fetch(prov.chatUrl(), {
+    bgFetch(prov.chatUrl(), {
       method:'POST',
       headers:{ 'Authorization':`Bearer ${apiKey}`, 'Content-Type':'application/json' },
       body: JSON.stringify({
